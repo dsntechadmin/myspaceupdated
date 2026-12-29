@@ -1,154 +1,149 @@
+"""Optional Matplotlib plotting; importing this module does not change backends."""
+
 import astropy.coordinates as coord
 import astropy.units as u
 import matplotlib as mpl
-from matplotlib.animation import FuncAnimation
 import matplotlib.pyplot as plt
 import numpy as np
+from matplotlib.animation import FuncAnimation
 
-from gala.mpl_style import hesperia, laguna, turbo_r  # noqa
+from .core import _finite_array
+
+
+def _bins(values, unit, name):
+    edges = _finite_array(u.Quantity(values).to_value(unit), name)
+    if edges.ndim not in (1, 2) or (edges.ndim == 2 and edges.shape[0] != 2):
+        raise ValueError(f"{name} must contain one edge array or two equal-length edge arrays")
+    if not 2 <= edges.shape[-1] <= 1001 or np.any(np.diff(edges, axis=-1) <= 0):
+        raise ValueError(f"{name} must have 2 to 1001 strictly increasing edges per axis")
+    return edges
+
+
+def _log_norm(histograms):
+    return mpl.colors.LogNorm(vmin=0.8, vmax=max(1.0, *(float(h.max()) for h in histograms)))
 
 
 class WedgeAnimation:
+    """Animate position/velocity distributions in angular wedges.
 
-    def __init__(self, x_bins, v_bins,
-                 wedge_size=20*u.deg, wedge_step=5*u.deg,
-                 x_unit=u.pc, v_unit=u.km/u.s):
+    Bin edges and positions carry Astropy units. Angles must be finite; the
+    step must generate no more than 720 frames. Built-in colormaps avoid an
+    implicit dependency on gala. Returned animations do not write files.
+    """
 
-        # For internal representations of quantities:
-        self.x_unit = x_unit
-        self.v_unit = v_unit
-
-        self._x_bins = u.Quantity(x_bins).to_value(x_unit)
-        self._v_bins = u.Quantity(v_bins).to_value(v_unit)
-
-        # Set up info to make wedge masks
-        wedgie_edgies = np.arange(0, 360,
-                                  wedge_step.to_value(u.deg))
-        wedge_l = wedgie_edgies
-        wedge_r = wedge_l + wedge_size.to_value(u.deg)
-        self._wedge_iter = list(zip(wedge_l, wedge_r))
+    def __init__(
+        self,
+        x_bins,
+        v_bins,
+        wedge_size=20 * u.deg,
+        wedge_step=5 * u.deg,
+        x_unit=u.pc,
+        v_unit=u.km / u.s,
+    ):
+        self.x_unit, self.v_unit = u.Unit(x_unit), u.Unit(v_unit)
+        if not self.x_unit.is_equivalent(u.m) or not self.v_unit.is_equivalent(u.m / u.s):
+            raise ValueError("x_unit and v_unit must be length and velocity units")
+        self._x_bins = _bins(x_bins, self.x_unit, "x_bins")
+        self._v_bins = _bins(v_bins, self.v_unit, "v_bins")
+        size = u.Quantity(wedge_size).to_value(u.deg)
+        step = u.Quantity(wedge_step).to_value(u.deg)
+        if not np.isscalar(size) or not np.isfinite(size) or not 0 < size <= 360:
+            raise ValueError("wedge_size must be in (0, 360] degrees")
+        if not np.isscalar(step) or not np.isfinite(step) or not 0.5 <= step <= 360:
+            raise ValueError("wedge_step must be in [0.5, 360] degrees (at most 720 frames)")
+        self._wedge_iter = [(left, left + size) for left in np.arange(0, 360, step)]
 
     def _animate_helper(self, X, V, axes=None, R_lim=None):
-        R = np.sqrt(X[0]**2 + X[1]**2)
-        phi = coord.Angle(np.arctan2(X[1], X[0]) * u.radian)
-        phi = phi.wrap_at(360*u.deg).degree
-
+        X = _finite_array(X, "positions")
+        V = _finite_array(V, "velocity panels")
+        if X.ndim != 2 or X.shape[0] != 3 or V.shape != (3, 2, X.shape[1]):
+            raise ValueError("positions must have shape (3, N); velocity panels (3, 2, N)")
+        radius = np.hypot(X[0], X[1])
+        phi = coord.Angle(np.arctan2(X[1], X[0]) * u.rad).wrap_at(360 * u.deg).degree
+        radial_mask = np.ones(X.shape[1], dtype=bool)
         if R_lim is not None:
-            R_mask = ((R > R_lim[0].to_value(self.x_unit)) &
-                      (R <= R_lim[1].to_value(self.x_unit)))
-        else:
-            R_mask = None
-
+            limits = _finite_array(u.Quantity(R_lim).to_value(self.x_unit), "R_lim")
+            if limits.shape != (2,) or limits[0] < 0 or limits[0] >= limits[1]:
+                raise ValueError("R_lim must contain increasing, nonnegative radial limits")
+            radial_mask = (radius > limits[0]) & (radius <= limits[1])
         if axes is None:
-            # set up figure and axes:
-            fig, axes = plt.subplots(2, 2, figsize=(10, 9.1),
-                                     constrained_layout=True)
-
-        # setup background "image" in xy panel
-        H, xe, ye = np.histogram2d(X[0], X[1], bins=self._x_bins)
-        axes[0, 0].pcolormesh(xe, ye, H.T, cmap='Greys',
-                              norm=mpl.colors.LogNorm())
-
-        # setup overlay image in xypanel
-        wedge_mesh = axes[0, 0].pcolormesh(
-            xe, ye, H.T, cmap='hesperia_r',
-            norm=mpl.colors.LogNorm())
-        wedge_mesh.set_array(np.full_like(H.T, np.nan).ravel())
-
-        # setup velocity panels
-        vel_mesh = []
-        for ax, VV in zip(axes.flat[1:], V):
-            H, xe, ye = np.histogram2d(VV[0], VV[1], bins=self._v_bins)
-            mesh = ax.pcolormesh(xe, ye, H.T, cmap='laguna_r',
-                                 norm=mpl.colors.LogNorm())
-            vel_mesh.append(mesh)
-        self._vel_norm = None
+            fig, axes = plt.subplots(2, 2, figsize=(10, 9.1), layout="constrained")
+        else:
+            axes = np.asarray(axes, dtype=object)
+            if axes.shape != (2, 2) or any(not isinstance(ax, mpl.axes.Axes) for ax in axes.flat):
+                raise ValueError("axes must be a (2, 2) array of Matplotlib axes")
+            fig = axes[0, 0].figure
+            if any(ax.figure is not fig for ax in axes.flat):
+                raise ValueError("all axes must belong to the same figure")
+        hist, xe, ye = np.histogram2d(X[0], X[1], bins=self._x_bins)
+        norm = _log_norm([hist])
+        axes[0, 0].pcolormesh(xe, ye, hist.T, cmap="Greys", norm=norm)
+        wedge_mesh = axes[0, 0].pcolormesh(xe, ye, np.zeros_like(hist.T), cmap="magma_r", norm=norm)
+        histograms = [np.histogram2d(pair[0], pair[1], bins=self._v_bins) for pair in V]
+        vel_norm = _log_norm([h[0] for h in histograms])
+        vel_mesh = [
+            ax.pcolormesh(xe, ye, hist.T, cmap="viridis", norm=vel_norm)
+            for ax, (hist, xe, ye) in zip(axes.flat[1:], histograms, strict=True)
+        ]
 
         def animate(i):
-            phi_l, phi_r = self._wedge_iter[i]
+            left, right = self._wedge_iter[i]
+            # Modular selection handles wedges crossing zero and full circles.
+            offset = (phi - left) % 360
+            mask = (offset < right - left) & radial_mask
+            hist = np.histogram2d(X[0, mask], X[1, mask], bins=self._x_bins)[0]
+            wedge_mesh.set_array(hist.T.ravel())
+            for pair, mesh in zip(V, vel_mesh, strict=True):
+                hist = np.histogram2d(pair[0, mask], pair[1, mask], bins=self._v_bins)[0]
+                mesh.set_array(hist.T.ravel())
+            return [wedge_mesh, *vel_mesh]
 
-            if phi_r <= 360:
-                mask = (phi > phi_l) & (phi <= phi_r)
-            else:
-                mask = (phi > phi_l) | ((phi+360) <= phi_r)
-
-            if R_mask is not None:
-                mask &= R_mask
-
-            H, xe, ye = np.histogram2d(X[0, mask], X[1, mask],
-                                       bins=self._x_bins)
-            wedge_mesh.set_array(H.T.ravel())
-
-            # velocity panels:
-            for VV, mesh in zip(V, vel_mesh):
-                H, xe, ye = np.histogram2d(VV[0][mask],
-                                           VV[1][mask],
-                                           bins=self._v_bins)
-                mesh.set_array(H.T.ravel())
-
-            if self._vel_norm is None:
-                self._vel_norm = mpl.colors.LogNorm(0.8, np.nanpercentile(H, 99.9))
-                for mesh in vel_mesh:
-                    mesh.set_norm(self._vel_norm)
-
-            return [wedge_mesh] + vel_mesh
-
-        def init_func():
-            return animate(0)
-
-        return fig, axes, animate, init_func
+        return fig, axes, animate, lambda: animate(0)
 
     def make_vxyz(self, gal, R_lim=None, axes=None):
-        # heliocentric Galactic position/velocity:
         X = gal.cartesian.xyz.to_value(self.x_unit)
         V = gal.velocity.d_xyz.to_value(self.v_unit)
-
-        vel_idx = [(0, 1), (0, 2), (1, 2)]
-        Vs = [(V[idx[0]], V[idx[1]]) for idx in vel_idx]
-
-        fig, axes, animate_func, init_func = self._animate_helper(
-            X, Vs, R_lim=R_lim, axes=axes)
-
-        # Axis labels:
-        axes[0, 0].set_xlabel(r'$x_\odot$ ' + f'[{self.x_unit:latex_inline}]')
-        axes[0, 0].set_ylabel(r'$y_\odot$ ' + f'[{self.x_unit:latex_inline}]')
-
-        names = 'xyz'
-        for ax, idx in zip(axes.flat[1:], vel_idx):
-            ax.set_xlabel('$v_{' + names[idx[0]] + r', \odot}$ ' + f'[{self.v_unit:latex_inline}]')
-            ax.set_ylabel('$v_{' + names[idx[1]] + r', \odot}$ ' + f'[{self.v_unit:latex_inline}]')
-
-        anim = FuncAnimation(
-            fig, animate_func, frames=len(self._wedge_iter),
-            interval=20, blit=True, repeat=True, init_func=init_func)
-
-        return anim
+        pairs = [(0, 1), (0, 2), (1, 2)]
+        fig, axes, animate, init = self._animate_helper(
+            X, [(V[i], V[j]) for i, j in pairs], axes=axes, R_lim=R_lim
+        )
+        self._position_labels(axes)
+        for ax, (i, j) in zip(axes.flat[1:], pairs, strict=True):
+            ax.set_xlabel(f"$v_{'xyz'[i]}$ [{self.v_unit:latex_inline}]")
+            ax.set_ylabel(f"$v_{'xyz'[j]}$ [{self.v_unit:latex_inline}]")
+        return FuncAnimation(
+            fig,
+            animate,
+            frames=len(self._wedge_iter),
+            init_func=init,
+            interval=20,
+            blit=True,
+            cache_frame_data=False,
+        )
 
     def make_myspace(self, gal, myspace1, myspace2, R_lim=None, axes=None):
-        # heliocentric Galactic position/velocity:
         X = gal.cartesian.xyz.to_value(self.x_unit)
         V = gal.velocity.d_xyz.to_value(self.v_unit)
+        pred1 = np.asarray(myspace1.get_model_v(V.T, X.T)).T
+        pred2 = np.asarray(myspace2.get_model_v(V.T, X.T)).T
+        fig, axes, animate, init = self._animate_helper(
+            X, [(V[0], V[1]), (pred1[0], pred1[1]), (pred2[0], pred2[1])], axes=axes, R_lim=R_lim
+        )
+        self._position_labels(axes)
+        for ax, title in zip(axes.flat[1:], ("Original", "Model 1", "Model 2"), strict=True):
+            ax.set_xlabel(f"$v_x$ [{self.v_unit:latex_inline}]")
+            ax.set_ylabel(f"$v_y$ [{self.v_unit:latex_inline}]")
+            ax.set_title(title)
+        return FuncAnimation(
+            fig,
+            animate,
+            frames=len(self._wedge_iter),
+            init_func=init,
+            interval=20,
+            blit=True,
+            cache_frame_data=False,
+        )
 
-        pred_V1 = myspace1.get_model_v(V.T, X.T).T
-        pred_V2 = myspace2.get_model_v(V.T, X.T).T
-
-        Vs = [(V[0], V[1]),
-              (pred_V1[0], pred_V1[1]),
-              (pred_V2[0], pred_V2[1])]
-
-        fig, axes, animate_func, init_func = self._animate_helper(
-            X, Vs, R_lim=R_lim, axes=axes)
-
-        # Axis labels:
-        axes[0, 0].set_xlabel(r'$x_\odot$ ' + f'[{self.x_unit:latex_inline}]')
-        axes[0, 0].set_ylabel(r'$y_\odot$ ' + f'[{self.x_unit:latex_inline}]')
-
-        for ax in axes[1]:
-            ax.set_xlabel(r'$v_{x, \odot}$ ' + f'[{self.v_unit:latex_inline}]')
-        axes[1, 0].set_ylabel(r'$v_{y, \odot}$ ' + f'[{self.v_unit:latex_inline}]')
-
-        anim = FuncAnimation(
-            fig, animate_func, frames=len(self._wedge_iter),
-            interval=20, blit=True, repeat=True, init_func=init_func)
-
-        return anim
+    def _position_labels(self, axes):
+        axes[0, 0].set_xlabel(f"$x$ [{self.x_unit:latex_inline}]")
+        axes[0, 0].set_ylabel(f"$y$ [{self.x_unit:latex_inline}]")

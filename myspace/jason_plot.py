@@ -1,197 +1,205 @@
-import matplotlib
-matplotlib.use('pdf')
-import os
-import sys
-import glob
-import numpy as np
+"""Legacy plotting entry points, using in-process Pillow GIF generation.
+
+XX is in kpc and VV is in km/s. No galpy, shell commands, external converters,
+PDF intermediates, or implicit backend selection are needed.
+"""
+
+from contextlib import contextmanager
+from pathlib import Path
+from shutil import copyfileobj
+from tempfile import TemporaryDirectory
+
 import matplotlib.pyplot as plt
-from astropy.table import Table, vstack
-from galpy.util import coords as transform
-from galpy.util.bovy_conversion import time_in_Gyr
+import numpy as np
+from matplotlib.animation import PillowWriter
 from matplotlib.patches import RegularPolygon
-import astropy.coordinates as coord
-import astropy.units as u
-import matplotlib as mpl
-from myspace import MySpace
-from sklearn.mixture import GaussianMixture
-from galpy.util import coords
 
-def make_hexplot(XX,VV,gs=100):
+from .core import _data_pair
+
+
+def _grid_size(gs):
+    if isinstance(gs, bool) or not isinstance(gs, (int, np.integer)) or not 2 <= gs <= 512:
+        raise ValueError("gs must be an integer between 2 and 512")
+    return int(gs)
+
+
+def _destination(path, suffix):
+    path = Path(path)
+    if path.suffix.lower() != suffix:
+        raise ValueError(f"output must use the {suffix} extension")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+@contextmanager
+def _gif_destination(path):
+    if path.exists() or path.is_symlink():
+        raise FileExistsError("output already exists; choose a new filename")
+    with TemporaryDirectory(prefix="myspace-") as directory:
+        temporary = Path(directory) / "animation.gif"
+        yield temporary
+        # Exclusive creation also rejects a symlink introduced during rendering.
+        with temporary.open("rb") as source, path.open("xb") as destination:
+            copyfileobj(source, destination)
+
+
+def save_animation(animation, output_path, *, fps=20, dpi=75):
+    """Save a Matplotlib animation as a GIF without overwriting any file."""
+    if not isinstance(fps, (int, float)) or not np.isfinite(fps) or not 0 < fps <= 60:
+        raise ValueError("fps must be in (0, 60]")
+    if not isinstance(dpi, (int, float)) or not np.isfinite(dpi) or not 1 <= dpi <= 300:
+        raise ValueError("dpi must be in [1, 300]")
+    path = _destination(output_path, ".gif")
+    with _gif_destination(path) as temporary:
+        animation.save(str(temporary), writer=PillowWriter(fps=fps), dpi=dpi)
+    return path
+
+
+def make_hexplot(XX, VV, gs=100, *, output_path="Hexgrid.pdf"):
+    """Write 19 local velocity panels; refuse to overwrite an existing file."""
+    XX, VV = _data_pair(XX, VV)
+    gs = _grid_size(gs)
+    path = _destination(output_path, ".pdf")
+    centers = np.array(
+        [
+            [0, 0, 0],
+            [0, 400, -400],
+            [-400, 400, 0],
+            [-400, 0, 400],
+            [0, -400, 400],
+            [400, -400, 0],
+            [400, 0, -400],
+            [0, 800, -800],
+            [-800, 800, 0],
+            [-800, 0, 800],
+            [0, -800, 800],
+            [800, -800, 0],
+            [800, 0, -800],
+            [800, 0, 0],
+            [-400, 800, -400],
+            [-400, -800, 400],
+            [-800, 0, 0],
+            [400, -800, 400],
+            [400, 800, -400],
+        ]
+    )
+    hcoord = centers[:, 0]
+    vcoord = 2 * np.sin(np.radians(60)) * (centers[:, 1] - centers[:, 2]) / 3
+    fig, ax = plt.subplots(figsize=(12, 12))
+    try:
+        ax.set_aspect("equal")
+        for i, (cx, cy) in enumerate(zip(hcoord, vcoord, strict=True)):
+            distance = np.hypot(XX[:, 0] - cx / 1000, XX[:, 1] - cy / 1000)
+            mask = (distance < 0.2) & (np.abs(XX[:, 2]) < 0.2)
+            ax.add_patch(
+                RegularPolygon(
+                    (cx, cy),
+                    numVertices=6,
+                    radius=800 / 3,
+                    orientation=np.pi / 6,
+                    facecolor="white",
+                    edgecolor="black",
+                    zorder=i * 2,
+                )
+            )
+            ax.hist2d(
+                VV[mask, 0] * 1.5 + cx,
+                VV[mask, 1] * 2 - 155 + cy,
+                range=[[cx - 220, cx + 220], [cy - 220, cy + 220]],
+                bins=gs,
+                cmin=1,
+                rasterized=True,
+                zorder=i * 2 + 1,
+            )
+        ax.set(xlim=(-1200, 1200), ylim=(-1200, 1200), xlabel="$x$ [pc]", ylabel="$y$ [pc]")
+        with path.open("xb") as stream:
+            fig.savefig(stream, format="pdf", bbox_inches="tight")
+    finally:
+        plt.close(fig)
+    return path
+
+
+def _write_wedges(XX, panels, path, gs, fps, frames):
+    """Use an exclusively created stream so existing files/symlinks are refused."""
+    if isinstance(frames, bool) or not isinstance(frames, int) or not 1 <= frames <= 360:
+        raise ValueError("frames must be an integer between 1 and 360")
+    if (
+        isinstance(fps, bool)
+        or not isinstance(fps, (int, float))
+        or not np.isfinite(fps)
+        or not 0 < fps <= 60
+    ):
+        raise ValueError("fps must be in (0, 60]")
+    phi = (np.arctan2(XX[:, 1], XX[:, 0]) + np.pi) % (2 * np.pi)
+    radius = np.hypot(XX[:, 0], XX[:, 1])
+    radial = (radius > 0.2) & (radius < 0.5) & (np.abs(XX[:, 2]) < 0.2)
+    fig, axes = plt.subplots(2, 2, figsize=(8, 8), layout="constrained")
+    writer = PillowWriter(fps=fps)
+    try:
+        with _gif_destination(path) as temporary, writer.saving(fig, str(temporary), dpi=75):
+            for frame in range(frames):
+                left = frame * 2 * np.pi / frames
+                mask = radial & (((phi - left) % (2 * np.pi)) < np.pi / 6)
+                for ax in axes.flat:
+                    ax.clear()
+                axes[0, 0].hist2d(
+                    XX[mask, 0], XX[mask, 1], bins=gs, range=[[-0.5, 0.5], [-0.5, 0.5]], cmin=1
+                )
+                axes[0, 0].set(xlabel="$x$ [kpc]", ylabel="$y$ [kpc]", title="Selected area")
+                for ax, (values, i, j, title) in zip(axes.flat[1:], panels, strict=True):
+                    ax.hist2d(
+                        values[mask, i],
+                        values[mask, j],
+                        bins=gs,
+                        range=[[-125, 125], [-125, 125]],
+                        cmin=1,
+                    )
+                    ax.set(
+                        xlabel=f"$v_{'xyz'[i]}$ [km/s]",
+                        ylabel=f"$v_{'xyz'[j]}$ [km/s]",
+                        title=title,
+                    )
+                writer.grab_frame()
+    finally:
+        plt.close(fig)
+    return path
+
+
+def make_before_after_animations(
+    XX, VV, tensors, myspace, gs=150, *, output_dir=".", fps=20, frames=36
+):
+    """Write Before-sfbil.gif and After-sfbil.gif; return their paths.
+
+    The old per-frame PDF outputs are no longer created. Existing files are
+    never replaced; use a fresh directory for another run.
     """
-    Make set of 19 UV planes in hexagonal regions around the solar position
-    Inputs: XX & VV are (N,3) position and velocity arrays
-            gs=number of bins per axis
-    (This is hacked together to centre the velocity distributions in the hexes)
-    """
-    coord = [[0,0,0],[0,400,-400],[-400,400,0],[-400,0,400],[0,-400,400],[400,-400,0],[400,0,-400],[0,800,-800],[-800,800,0],[-800,0,800],[0,-800,800],[800,-800,0],[800,0,-800],[800,0,0],[-400,800,-400],[-400,-800,400],[-800,0,0],[400,-800,400],[400,800,-400]]
+    XX, VV = _data_pair(XX, VV)
+    gs = _grid_size(gs)
+    corrected = np.asarray(myspace.get_model_v(VV, XX, tensors=tensors))
+    paths = [
+        _destination(Path(output_dir) / name, ".gif")
+        for name in ("Before-sfbil.gif", "After-sfbil.gif")
+    ]
+    if any(path.exists() or path.is_symlink() for path in paths):
+        raise FileExistsError("animation output already exists; choose a new output directory")
+    for path, values in zip(paths, (VV, corrected), strict=True):
+        panels = [(values, i, j, "Velocity distribution") for i, j in ((0, 1), (0, 2), (1, 2))]
+        _write_wedges(XX, panels, path, gs, fps, frames)
+    return tuple(paths)
 
-    # Horizontal cartesian coords
-    hcoord = [c[0] for c in coord]
 
-    # Vertical cartersian coords
-    vcoord = [2. * np.sin(np.radians(60)) * (c[1] - c[2]) /3. for c in coord]
-
-    fig, ax = plt.subplots(1,figsize=(20,20))
-    ax.set_aspect('equal')
-
-    nhex=len(coord)
-    # Add some coloured hexagons
-    for i in range(0,nhex):
-        xi=(XX[:,0])+hcoord[i]/1000.
-        yi=(YY[:,1])+vcoord[i]/1000.
-        idist=np.sqrt(xi**2+yi**2)
-        iindx=(idist<0.2)*(np.fabs(XX[:,2])<0.2)
-        hex = RegularPolygon((hcoord[i], vcoord[i]), numVertices=6, radius=800./3., 
-                             orientation=np.radians(30), 
-                             facecolor='white', alpha=1., edgecolor='k',zorder=i*2)
-        ax.add_patch(hex)
-        ax.hist2d(VV[:,0][iindx]*1.5+hcoord[i],VV[:,1][iindx]*2.-375.+220.+vcoord[i],range=[[hcoord[i]-220.,hcoord[i]+220],[vcoord[i]-220,vcoord[i]+220]],bins=gs,cmin=1.0e-50,rasterized=True,density=True,zorder=i*2+1)
-        ax.set_xlim(-1200,1200)
-        ax.set_ylim(-1200,1200)
-        ax.set_xlabel(r'$x\ (\mathrm{pc})$',fontsize=20)
-        ax.set_ylabel(r'$y\ (\mathrm{pc})$',fontsize=20)
-        ax.tick_params(axis='both', labelsize=20)
-
-    #hex2 = RegularPolygon((800,2.*np.sin(np.radians(60))*(1600) /3.), numVertices=6, radius=800./3.,orientation=np.radians(30), 
-    #                      facecolor='white', alpha=1., edgecolor='k',zorder=0)
-    #ax.add_patch(hex2)
-    plt.savefig('Hexgrid.pdf',bbox_inches='tight')
-    #plt.show()
-    plt.close()
-
-def make_before_after_animations(XX,VV,tensors,myspace,gs=150):
-    """
-    Make animations of X-Y, vx-vy, vx-vz, vy-vz in a series of wedges around the solar position beore and after transform
-    Inputs: XX & VV are (N,3) position and velocity arrays
-    gs=number of bins per axis
-    tensors and myspace objects from MySpace
-    """
-    sr,sp,sz=coords.rect_to_cyl(XX[:,0], XX[:,1], XX[:,2])
-    sp=sp+np.pi
-    dist2=np.sqrt(XX[:,0]**2+XX[:,1]**2)
-    rindx=(dist2>0.2)*(dist2<.5)*(np.fabs(XX[:,2])<0.2)
-    for i in range(0,36):
-        wedgedex=rindx*(sp>(i*np.pi/18.))*(sp<((i+3)*np.pi/18.))
-        if i==34:
-            wedgedex=rindx*(sp>(i*np.pi/18.))*(sp<((i+3)*np.pi/18.))+rindx*(sp>0.)*(sp<((1)*np.pi/18.))
-        if i==35:
-            wedgedex=rindx*(sp>(i*np.pi/18.))*(sp<((i+3)*np.pi/18.))+rindx*(sp>0.)*(sp<((2)*np.pi/18.))
-        print(wedgedex.sum(),'stars in wedge',i)
-                        
-        f, ((ax1,ax2),(ax3,ax4)) = plt.subplots(2, 2, figsize=(15,15))
-        ax1.hist2d(XX[:,0][wedgedex],XX[:,1][wedgedex],range=[[-0.5,0.5],[-0.5,0.5]],bins=gs,cmin=1.0e-50,rasterized=True,density=True)
-        ax1.set_xlabel(r'$X\ (\mathrm{kpc})$',fontsize=20)
-        ax1.set_ylabel(r'$Y\ (\mathrm{kpc})$',fontsize=20)
-        ax1.set_xlim(-0.5,0.5)
-        ax1.set_ylim(-0.5,0.5)
-        ax2.hist2d(VV[:,0][wedgedex],VV[:,1][wedgedex],range=[[-125,125],[-125,125]],bins=gs,cmin=1.0e-50,rasterized=True,density=True)
-        ax2.set_xlabel(r'$v_X\ (\mathrm{km\ s}^{-1})$',fontsize=20)
-        ax2.set_ylabel(r'$v_Y\ (\mathrm{km\ s}^{-1})$',fontsize=20)
-        ax2.set_xlim(-125,125)
-        ax2.set_ylim(-125,125)
-        ax3.hist2d(VV[:,0][wedgedex],VV[:,2][wedgedex],range=[[-125,125],[-125,125]],bins=gs,cmin=1.0e-50,rasterized=True,density=True)
-        ax3.set_xlabel(r'$v_X\ (\mathrm{km\ s}^{-1})$',fontsize=20)
-        ax3.set_ylabel(r'$v_Z\ (\mathrm{km\ s}^{-1})$',fontsize=20)
-        ax3.set_xlim(-125,125)
-        ax3.set_ylim(-125,125)
-        ax4.hist2d(VV[:,1][wedgedex],VV[:,2][wedgedex],range=[[-125,125],[-125,125]],bins=gs,cmin=1.0e-50,rasterized=True,density=True)
-        ax4.set_xlabel(r'$v_Y\ (\mathrm{km\ s}^{-1})$',fontsize=20)
-        ax4.set_ylabel(r'$v_Z\ (\mathrm{km\ s}^{-1})$',fontsize=20)
-        ax4.set_xlim(-125,125)
-        ax4.set_ylim(-125,125)
-        ax1.tick_params(axis='both', which='major', labelsize=15)
-        ax2.tick_params(axis='both', which='major', labelsize=15)
-        ax3.tick_params(axis='both', which='major', labelsize=15)
-        ax4.tick_params(axis='both', which='major', labelsize=15)
-        plt.savefig('Pre-transform'+str("{:02d}".format(i))+'.pdf',bbox_inches='tight')
-        plt.close()
-    
-        fix=myspace.get_model_v(tensors,VV[wedgedex],XX[wedgedex])
-    
-        f, ((ax1,ax2),(ax3,ax4)) = plt.subplots(2, 2, figsize=(15,15))
-        ax1.hist2d(XX[:,0][wedgedex],XX[:,1][wedgedex],range=[[-0.5,0.5],[-0.5,0.5]],bins=gs,cmin=1.0e-50,rasterized=True,density=True)
-        ax1.set_xlabel(r'$X\ (\mathrm{kpc})$',fontsize=20)
-        ax1.set_ylabel(r'$Y\ (\mathrm{kpc})$',fontsize=20)
-        ax1.set_xlim(-0.5,0.5)
-        ax1.set_ylim(-0.5,0.5)
-        ax2.hist2d(fix[:,0],fix[:,1],range=[[-125,125],[-125,125]],bins=gs,cmin=1.0e-50,rasterized=True,density=True)
-        ax2.set_xlabel(r'$v_X\ (\mathrm{km\ s}^{-1})$',fontsize=20)
-        ax2.set_ylabel(r'$v_Y\ (\mathrm{km\ s}^{-1})$',fontsize=20)
-        ax2.set_xlim(-125,125)
-        ax2.set_ylim(-125,125)
-        ax3.hist2d(fix[:,0],fix[:,2],range=[[-125,125],[-125,125]],bins=gs,cmin=1.0e-50,rasterized=True,density=True)
-        ax3.set_xlabel(r'$v_X\ (\mathrm{km\ s}^{-1})$',fontsize=20)
-        ax3.set_ylabel(r'$v_Z\ (\mathrm{km\ s}^{-1})$',fontsize=20)
-        ax3.set_xlim(-125,125)
-        ax3.set_ylim(-125,125)
-        ax4.hist2d(fix[:,1],fix[:,2],range=[[-125,125],[-125,125]],bins=gs,cmin=1.0e-50,rasterized=True,density=True)
-        ax4.set_xlabel(r'$v_Y\ (\mathrm{km\ s}^{-1})$',fontsize=20)
-        ax4.set_ylabel(r'$v_Z\ (\mathrm{km\ s}^{-1})$',fontsize=20)
-        ax4.set_xlim(-125,125)
-        ax4.set_ylim(-125,125)
-        ax1.tick_params(axis='both', which='major', labelsize=15)
-        ax2.tick_params(axis='both', which='major', labelsize=15)
-        ax3.tick_params(axis='both', which='major', labelsize=15)
-        ax4.tick_params(axis='both', which='major', labelsize=15)
-        plt.savefig('Post-transform'+str("{:02d}".format(i))+'.pdf',bbox_inches='tight')
-        plt.close()
-
-    os.system('convert -delay 5 -loop 0 Post-transform*.pdf After-sfbil.gif')
-    os.system('convert -delay 5 -loop 0 Pre-transform*.pdf Before-sfbil.gif')
-
-def make_corrections_animation(XX,VV,tensorsx,myspacex,tensorsxv,myspacexv,gs=150):
-    """
-    Make animation of X-Y & vx-vy in a series of wedges around the solar position for uncorrectd, x corrected and xv corrected velocity vectors
-    Inputs: XX & VV are (N,3) position and velocity arrays
-    gs=number of bins per axis
-    tensorsx and myspacex objects from MySpace with only 'x'
-    tensorsvx and myspace vx objects from MySpace with 'x' and 'xv'     
-    """
-    sr,sp,sz=bovy_coords.rect_to_cyl(XX[:,0], XX[:,1], XX[:,2])
-    sp=sp+np.pi
-    dist2=np.sqrt(XX[:,0]**2+XX[:,1]**2)
-    rindx=(dist2>0.2)*(dist2<.5)*(np.fabs(XX[:,2])<0.2)
-    for i in range(0,36):
-        wedgedex=rindx*(sp>(i*np.pi/18.))*(sp<((i+3)*np.pi/18.))
-        if i==34:
-            wedgedex=rindx*(sp>(i*np.pi/18.))*(sp<((i+3)*np.pi/18.))+rindx*(sp>0.)*(sp<((1)*np.pi/18.))
-        if i==35:
-            wedgedex=rindx*(sp>(i*np.pi/18.))*(sp<((i+3)*np.pi/18.))+rindx*(sp>0.)*(sp<((2)*np.pi/18.))
-        print(wedgedex.sum(),'stars in wedge',i)
-
-        fixx=myspacex.get_model_v(tensorsx,VV[wedgedex],XX[wedgedex])
-        fixxv=myspacexv.get_model_v(tensorsxv,VV[wedgedex],XX[wedgedex])
-
-        f, ((ax1,ax2),(ax3,ax4)) = plt.subplots(2, 2, figsize=(15,15))
-        ax1.hist2d(XX[:,0][wedgedex],XX[:,1][wedgedex],range=[[-0.5,0.5],[-0.5,0.5]],bins=gs,cmin=1.0e-50,rasterized=True,density=True)
-        ax1.set_xlabel(r'$X\ (\mathrm{kpc})$',fontsize=20)
-        ax1.set_ylabel(r'$Y\ (\mathrm{kpc})$',fontsize=20)
-        ax1.set_xlim(-0.5,0.5)
-        ax1.set_ylim(-0.5,0.5)
-        ax1.set_title(r'$\mathrm{Selected\ area}$',fontsize=20)
-        ax2.hist2d(VV[:,0][wedgedex],VV[:,1][wedgedex],range=[[-125,125],[-125,125]],bins=gs,cmin=1.0e-50,rasterized=True,density=True)
-        ax2.set_xlabel(r'$v_X\ (\mathrm{km\ s}^{-1})$',fontsize=20)
-        ax2.set_ylabel(r'$v_Y\ (\mathrm{km\ s}^{-1})$',fontsize=20)
-        ax2.set_xlim(-125,125)
-        ax2.set_ylim(-125,125)
-        ax2.set_title(r'$\mathrm{No\ correction}$',fontsize=20)
-        ax3.hist2d(fixx[:,0],fixx[:,1],range=[[-125,125],[-125,125]],bins=gs,cmin=1.0e-50,rasterized=True,density=True)
-        ax3.set_xlabel(r'$v_X\ (\mathrm{km\ s}^{-1})$',fontsize=20)
-        ax3.set_ylabel(r'$v_Y\ (\mathrm{km\ s}^{-1})$',fontsize=20)
-        ax3.set_xlim(-125,125)
-        ax3.set_ylim(-125,125)
-        ax3.set_title(r'$\mathrm{x\ correction}$',fontsize=20)
-        ax4.hist2d(fixxv[:,0],fixxv[:,1],range=[[-125,125],[-125,125]],bins=gs,cmin=1.0e-50,rasterized=True,density=True)
-        ax4.set_xlabel(r'$v_X\ (\mathrm{km\ s}^{-1})$',fontsize=20)
-        ax4.set_ylabel(r'$v_Y\ (\mathrm{km\ s}^{-1})$',fontsize=20)
-        ax4.set_xlim(-125,125)
-        ax4.set_ylim(-125,125)
-        ax4.set_title(r'$\mathrm{xv\ correction}$',fontsize=20)
-        ax1.tick_params(axis='both', which='major', labelsize=15)
-        ax2.tick_params(axis='both', which='major', labelsize=15)
-        ax3.tick_params(axis='both', which='major', labelsize=15)
-        ax4.tick_params(axis='both', which='major', labelsize=15)
-        plt.savefig('orders'+str("{:02d}".format(i))+'.pdf',bbox_inches='tight')
-        plt.close()
-
-    os.system('convert -delay 5 -loop 0 orders*.pdf orders.gif')
+def make_corrections_animation(
+    XX, VV, tensorsx, myspacex, tensorsxv, myspacexv, gs=150, *, output_dir=".", fps=20, frames=36
+):
+    """Write orders.gif comparing uncorrected, x and xv-corrected velocities."""
+    XX, VV = _data_pair(XX, VV)
+    gs = _grid_size(gs)
+    fixed_x = np.asarray(myspacex.get_model_v(VV, XX, tensors=tensorsx))
+    fixed_xv = np.asarray(myspacexv.get_model_v(VV, XX, tensors=tensorsxv))
+    panels = [
+        (VV, 0, 1, "Original"),
+        (fixed_x, 0, 1, "x correction"),
+        (fixed_xv, 0, 1, "xv correction"),
+    ]
+    path = _destination(Path(output_dir) / "orders.gif", ".gif")
+    return _write_wedges(XX, panels, path, gs, fps, frames)
